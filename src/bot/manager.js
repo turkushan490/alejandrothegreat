@@ -70,8 +70,57 @@ async function logAudioPipelineDiagnostics() {
 // database id. There's no single "the bot" anymore; every caller resolves
 // the instance it needs either by botId directly or by which guild it
 // controls (see findInstanceForGuild).
-const instances = new Map(); // botId -> { client, player }
+const instances = new Map(); // botId -> { client, player, ytWatchdog }
 const startPromises = new Map(); // botId -> in-flight start promise
+
+// discord-player-youtubei's extractor id - we look it up by this to tell
+// whether its InnerTube actually initialized.
+const YT_EXTRACTOR_ID = 'com.retrouser955.discord-player.discord-player-youtubei';
+
+// Registering the Youtubei extractor runs Innertube.create(), which reaches out
+// to YouTube. If that single call fails (a transient network blip at startup),
+// discord-player deletes the extractor from the store and EVERY search/resolve
+// silently returns "no results" until the process is restarted - which is
+// exactly what left the bot "dead". Retry with backoff so a blip doesn't brick
+// search for days.
+async function registerYoutubeExtractor(player) {
+  const MAX = 4;
+  for (let attempt = 1; attempt <= MAX; attempt++) {
+    let ext = null;
+    try {
+      if (player.extractors.isRegistered(YT_EXTRACTOR_ID)) {
+        await player.extractors.unregister(YT_EXTRACTOR_ID).catch(() => {});
+      }
+      ext = await player.extractors.register(YoutubeiExtractor, { createStream: createCachedStream(undefined) });
+    } catch (err) {
+      console.warn(`[audio] YouTube extractor register attempt ${attempt}/${MAX} threw: ${err.message}`);
+    }
+    if (ext && ext.innerTube) {
+      console.log(`[audio] YouTube extractor ready${attempt > 1 ? ` (attempt ${attempt})` : ''}`);
+      return true;
+    }
+    console.warn(`[audio] YouTube extractor not ready (attempt ${attempt}/${MAX}) - InnerTube init failed`);
+    if (attempt < MAX) await new Promise((r) => setTimeout(r, 3000 * attempt));
+  }
+  console.error('[audio] YouTube extractor failed to initialize - the watchdog will keep retrying every few minutes.');
+  return false;
+}
+
+// Every few minutes, if the Youtubei extractor is gone or never got its
+// InnerTube, rebuild it. The check itself is free (no network) unless it's
+// actually dead, so a transient failure self-heals instead of needing a
+// manual restart.
+function startYoutubeWatchdog(player) {
+  const timer = setInterval(() => {
+    const ext = player.extractors.get(YT_EXTRACTOR_ID);
+    if (!ext || !ext.innerTube) {
+      console.warn('[audio] YouTube extractor is down - re-initializing (watchdog)...');
+      registerYoutubeExtractor(player).catch((e) => console.warn('[audio] watchdog re-init error:', e.message));
+    }
+  }, 5 * 60 * 1000);
+  timer.unref?.();
+  return timer;
+}
 
 export function getClient(botId) {
   return instances.get(botId)?.client || null;
@@ -105,6 +154,7 @@ export function findInstanceForGuild(guildId) {
 export async function stopBotInstance(botId) {
   const inst = instances.get(botId);
   if (inst) {
+    if (inst.ytWatchdog) clearInterval(inst.ytWatchdog);
     await inst.client.destroy();
   }
   instances.delete(botId);
@@ -136,7 +186,14 @@ export async function startBotInstance(botId) {
     // without re-hitting YouTube). See src/bot/audioCache.js.
     const ci = cacheInfo();
     console.log(`[audio] cache dir ${ci.dir} (${ci.count}/${ci.max} files)`);
-    await newPlayer.extractors.register(YoutubeiExtractor, { createStream: createCachedStream(undefined) });
+    // Surface extractor activation errors instead of letting an unhandled
+    // 'error' event escape the store.
+    newPlayer.extractors.on('error', (_ctx, extractor, err) => {
+      console.warn(`[audio] extractor error (${extractor?.identifier || 'unknown'}): ${err?.message || err}`);
+    });
+    // Resilient YouTube registration (retries if InnerTube init fails) - a
+    // transient failure here used to silently brick all search until restart.
+    await registerYoutubeExtractor(newPlayer);
     await newPlayer.extractors.register(SpotifyExtractor, {
       clientId: bot.spotifyClientId || undefined,
       clientSecret: bot.spotifyClientSecret || undefined,
@@ -170,7 +227,8 @@ export async function startBotInstance(botId) {
     newClient.once('ready', readyEvent);
     newClient.on('interactionCreate', interactionCreateEvent);
 
-    instances.set(botId, { client: newClient, player: newPlayer });
+    const ytWatchdog = startYoutubeWatchdog(newPlayer);
+    instances.set(botId, { client: newClient, player: newPlayer, ytWatchdog });
 
     await newClient.login(bot.discordToken);
     await deploySlashCommands(bot.discordToken, bot.discordClientId);
